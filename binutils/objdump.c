@@ -134,6 +134,7 @@ static size_t prefix_length;
 static bool unwind_inlines;		/* --inlines.  */
 static const char * source_comment;     /* --source_comment.  */
 static bool visualize_jumps = false;	/* --visualize-jumps.  */
+static bool visualize_jumps_dot = false; /* --visualize-jumps-dot.  */
 static bool color_output = false;	/* --visualize-jumps=color.  */
 static bool extended_color_output = false; /* --visualize-jumps=extended-color.  */
 static int process_links = false;       /* --process-links.  */
@@ -437,6 +438,9 @@ usage (FILE *stream, int status)
                                  Use extended 8-bit color codes\n"));
       fprintf (stream, _("\
       --visualize-jumps=off      Disable jump visualization\n"));
+      fprintf (stream, _("\
+      --visualize-jumps-dot      Generate DOT files for jump visualization\n\
+                                 (respects -d function filtering)\n"));
 #if DEFAULT_FOR_COLORED_DISASSEMBLY
       fprintf (stream, _("\
       --disassembler-color=off       Disable disassembler color output.\n"));
@@ -496,6 +500,7 @@ enum option_values
 #endif
     OPTION_SFRAME,
     OPTION_VISUALIZE_JUMPS,
+    OPTION_VISUALIZE_JUMPS_DOT,
     OPTION_DISASSEMBLER_COLOR
   };
 
@@ -565,6 +570,7 @@ static struct option long_options[]=
   {"unicode", required_argument, NULL, 'U'},
   {"version", no_argument, NULL, 'V'},
   {"visualize-jumps", optional_argument, 0, OPTION_VISUALIZE_JUMPS},
+  {"visualize-jumps-dot", no_argument, 0, OPTION_VISUALIZE_JUMPS_DOT},
   {"wide", no_argument, NULL, 'w'},
   {"disassembler-color", required_argument, NULL, OPTION_DISASSEMBLER_COLOR},
   {NULL, no_argument, NULL, 0}
@@ -844,7 +850,7 @@ free_only_list (void)
     }
 }
 
-
+
 static void
 dump_section_header (bfd *abfd, asection *section, void *data)
 {
@@ -2625,6 +2631,24 @@ struct jump_info
   int level;
 };
 
+/* Structure to represent a basic block for DOT file generation.  */
+
+struct basic_block
+{
+  /* Start address of the basic block.  */
+  bfd_vma start_addr;
+  /* End address of the basic block.  */
+  bfd_vma end_addr;
+  /* Disassembly text for this basic block.  */
+  char *disasm_text;
+  /* Array of target addresses this block jumps to.  */
+  bfd_vma *jump_targets;
+  /* Number of jump targets.  */
+  size_t jump_count;
+  /* Next basic block in the list.  */
+  struct basic_block *next;
+};
+
 /* Construct a jump object for a jump from start
    to end with the corresponding level.  */
 
@@ -2999,6 +3023,535 @@ jump_info_visualize_address (bfd_vma address,
 
       ji = ji->next;
     }
+}
+
+/* Basic block management functions for DOT file generation.  */
+
+/* Create a new basic block.  */
+
+static struct basic_block *
+basic_block_new (bfd_vma start_addr, bfd_vma end_addr, const char *disasm_text)
+{
+  struct basic_block *bb = xmalloc (sizeof (struct basic_block));
+  
+  bb->start_addr = start_addr;
+  bb->end_addr = end_addr;
+  bb->disasm_text = xstrdup (disasm_text ? disasm_text : "");
+  bb->jump_targets = NULL;
+  bb->jump_count = 0;
+  bb->next = NULL;
+  
+  return bb;
+}
+
+/* Free a basic block and return the next one.  */
+
+static struct basic_block *
+basic_block_free (struct basic_block *bb)
+{
+  struct basic_block *next = NULL;
+  
+  if (bb)
+    {
+      next = bb->next;
+      if (bb->disasm_text)
+        free (bb->disasm_text);
+      if (bb->jump_targets)
+        free (bb->jump_targets);
+      free (bb);
+    }
+  
+  return next;
+}
+
+/* Add a jump target to a basic block.  */
+
+static void
+basic_block_add_jump_target (struct basic_block *bb, bfd_vma target)
+{
+  if (!bb)
+    return;
+    
+  bb->jump_targets = xrealloc (bb->jump_targets, 
+                               (bb->jump_count + 1) * sizeof (bfd_vma));
+  bb->jump_targets[bb->jump_count] = target;
+  bb->jump_count++;
+}
+
+/* Generate DOT file for function with basic blocks and jumps.  */
+
+static void
+generate_dot_file (const char *function_name, 
+                   struct basic_block *blocks,
+                   bfd_vma function_start)
+{
+  (void)function_start;
+  FILE *dot_file;
+  char *filename;
+  struct basic_block *bb;
+  size_t i;
+  
+  if (!function_name || !blocks)
+    return;
+    
+  /* Create filename: function_name.dot */
+  filename = xmalloc (strlen (function_name) + 5);
+  sprintf (filename, "%s.dot", function_name);
+  
+  dot_file = fopen (filename, "w");
+  if (!dot_file)
+    {
+      fprintf (stderr, "Warning: Could not create DOT file %s\n", filename);
+      free (filename);
+      return;
+    }
+  
+  /* Write DOT file header */
+  fprintf (dot_file, "digraph \"%s\" {\n", function_name);
+  fprintf (dot_file, "  rankdir=TB;\n");
+  fprintf (dot_file, "  ranksep=1.5;\n");
+  fprintf (dot_file, "  nodesep=1.0;\n");
+  fprintf (dot_file, "  splines=ortho;\n");
+  fprintf (dot_file, "  concentrate=false;\n");
+  fprintf (dot_file, "  ordering=out;\n");
+  fprintf (dot_file, "  node [shape=box, fontname=\"Courier\", align=\"left\", style=filled, fillcolor=lightblue, fixedsize=false, width=6.0];\n");
+  fprintf (dot_file, "  edge [constraint=true, color=black];\n\n");
+  
+  /* Write nodes for basic blocks */
+  for (bb = blocks; bb; bb = bb->next)
+    {
+      fprintf (dot_file, "  \"bb_%lx\" [label=\"", 
+               (unsigned long)(bb->start_addr));
+      
+      /* Escape special characters in disassembly text */
+      const char *text = bb->disasm_text;
+      while (*text)
+        {
+          switch (*text)
+            {
+            case '"':
+              fprintf (dot_file, "\\\"");
+              break;
+            case '\\':
+              fprintf (dot_file, "\\\\");
+              break;
+            case '\n':
+              fprintf (dot_file, "\\l");
+              break;
+            default:
+              fputc (*text, dot_file);
+              break;
+            }
+          text++;
+        }
+      
+      fprintf (dot_file, "\"];\n");
+    }
+  
+  fprintf (dot_file, "\n");
+  
+  /* Write edges for jumps */
+  for (bb = blocks; bb; bb = bb->next)
+    {
+      for (i = 0; i < bb->jump_count; i++)
+        {
+          fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\";\n",
+                   (unsigned long)(bb->start_addr),
+                   (unsigned long)(bb->jump_targets[i]));
+        }
+    }
+  
+  /* Add subgraph ranking to force strict vertical layout - one node per level */
+  fprintf (dot_file, "\n  /* Subgraph ranking for strict vertical layout */\n");
+  for (bb = blocks; bb; bb = bb->next)
+    {
+      fprintf (dot_file, "  subgraph {\n");
+      fprintf (dot_file, "    rank=same;\n");
+      fprintf (dot_file, "    \"bb_%lx\";\n",
+               (unsigned long)(bb->start_addr ));
+      fprintf (dot_file, "  }\n");
+    }
+  
+  /* Add invisible ordering edges to ensure vertical sequence */
+  fprintf (dot_file, "\n  /* Invisible edges for vertical ordering */\n");
+  struct basic_block *prev_bb = blocks;
+  for (bb = blocks->next; bb; bb = bb->next)
+    {
+      fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\" [style=invis, weight=100];\n",
+               (unsigned long)(prev_bb->start_addr),
+               (unsigned long)(bb->start_addr));
+      prev_bb = bb;
+    }
+  
+  fprintf (dot_file, "}\n");
+  fclose (dot_file);
+  
+  printf ("Generated DOT file: %s\n", filename);
+  free (filename);
+}
+
+/* Create basic blocks from disassembly and jump information.  */
+
+static struct basic_block *
+create_basic_blocks (struct disassemble_info *inf,
+                     disassembler_ftype disassemble_fn,
+                     bfd_vma start_offset,
+                     bfd_vma stop_offset,
+                     bfd_vma rel_offset,
+                     arelent **relpp,
+                     arelent **relppend,
+                     struct jump_info *jumps)
+{
+  struct objdump_disasm_info *aux;
+  asection *section;
+  struct basic_block *blocks = NULL, *current_block = NULL;
+  bfd_vma addr_offset;
+  unsigned int opb = inf->octets_per_byte;
+  int octets = opb;
+  SFILE sfile;
+  char *block_text = NULL;
+  size_t block_text_size = 0;
+  bfd_vma block_start = start_offset;
+  struct jump_info *ji;
+  bool *is_jump_target = NULL;
+  size_t num_addresses;
+  
+  aux = (struct objdump_disasm_info *) inf->application_data;
+  section = inf->section;
+  
+  /* Calculate number of possible addresses */
+  num_addresses = (stop_offset - start_offset) / opb + 1;
+  
+  /* Mark jump targets */
+  is_jump_target = xcalloc (num_addresses, sizeof (bool));
+  
+  /* Mark jump targets */
+  for (ji = jumps; ji; ji = ji->next)
+    {
+      if (ji->end >= section->vma + start_offset && 
+          ji->end < section->vma + stop_offset)
+        {
+          size_t target_idx = (ji->end - section->vma - start_offset) / opb;
+          if (target_idx < num_addresses)
+            is_jump_target[target_idx] = true;
+        }
+    }
+  
+  sfile.alloc = 1024;
+  sfile.buffer = (char *) xmalloc (sfile.alloc);
+  sfile.pos = 0;
+  
+  inf->insn_info_valid = 0;
+  disassemble_set_printf (inf, &sfile, (fprintf_ftype) objdump_sprintf,
+                          (fprintf_styled_ftype) objdump_styled_sprintf);
+  
+  addr_offset = start_offset;
+  
+  while (addr_offset < stop_offset)
+    {
+      int previous_octets;
+      bool is_branch = false;
+      size_t current_idx = (addr_offset - start_offset) / opb;
+      
+      /* Check if this address is a jump target and we need to end current block */
+      if (current_idx < num_addresses && is_jump_target[current_idx] && 
+          block_text != NULL && strlen(block_text) > 0)
+        {
+          /* End current basic block */
+          struct basic_block *bb = basic_block_new (section->vma + block_start,
+                                                    section->vma + addr_offset,
+                                                    block_text);
+          if (blocks == NULL)
+            blocks = bb;
+          else
+            current_block->next = bb;
+          current_block = bb;
+          
+          /* Add explicit jump targets for this block */
+          for (ji = jumps; ji; ji = ji->next)
+            {
+              size_t i;
+              for (i = 0; i < ji->start.count; i++)
+                {
+                  if (ji->start.addresses[i] >= section->vma + block_start &&
+                      ji->start.addresses[i] < section->vma + addr_offset)
+                    {
+                      basic_block_add_jump_target (bb, ji->end);
+                    }
+                }
+            }
+          
+          /* Add fall-through edge from previous block if it doesn't end with unconditional branch */
+          /* We need to check if the previous block ended with an unconditional branch */
+          /* For now, add fall-through edge - this will be refined */
+          if (current_block != blocks) /* Not the first block */
+            {
+              /* Find previous block */
+              struct basic_block *prev = blocks;
+              while (prev != NULL && prev->next != current_block)
+                prev = prev->next;
+              if (prev != NULL && prev->end_addr == section->vma + addr_offset)
+                {
+                  /* Previous block flows directly into this one - add fall-through edge */
+                  basic_block_add_jump_target (prev, section->vma + addr_offset);
+                }
+            }
+          
+          /* Reset for next block */
+          free (block_text);
+          block_text = NULL;
+          block_text_size = 0;
+          block_start = addr_offset;
+        }
+      
+      /* Initialize block_text if needed */
+      if (block_text == NULL)
+        {
+          block_text_size = 1024;
+          block_text = xmalloc (block_text_size);
+          block_text[0] = '\0';
+        }
+      
+      /* Remember the length of the previous instruction */
+      previous_octets = octets;
+      octets = 0;
+      
+      sfile.pos = 0;
+      inf->bytes_per_line = 0;
+      inf->bytes_per_chunk = 0;
+      inf->flags = ((disassemble_all ? DISASSEMBLE_DATA : 0)
+                    | (wide_output ? WIDE_OUTPUT : 0));
+      if (machine)
+        inf->flags |= USER_SPECIFIED_MACHINE_TYPE;
+      
+      /* Set up relocation handling */
+      if (inf->disassembler_needs_relocs
+          && (bfd_get_file_flags (aux->abfd) & EXEC_P) == 0
+          && (bfd_get_file_flags (aux->abfd) & DYNAMIC) == 0
+          && relpp < relppend)
+        {
+          bfd_signed_vma distance_to_rel;
+          distance_to_rel = (*relpp)->address - (rel_offset + addr_offset);
+          
+          if (distance_to_rel == 0
+              || (distance_to_rel > 0
+                  && distance_to_rel < (bfd_signed_vma) (previous_octets/ opb)))
+            {
+              inf->flags |= INSN_HAS_RELOC;
+            }
+        }
+      
+      if (! disassemble_all
+          && (section->flags & (SEC_CODE | SEC_HAS_CONTENTS))
+          == (SEC_CODE | SEC_HAS_CONTENTS))
+        inf->stop_vma = section->vma + stop_offset;
+      
+      inf->stop_offset = stop_offset;
+      
+      /* Disassemble instruction */
+      inf->insn_info_valid = 0;
+      disassembler_in_comment = false;
+      octets = (*disassemble_fn) (section->vma + addr_offset, inf);
+      
+      /* Append disassembly to current block text */
+      if (sfile.pos > 0)
+        {
+          size_t current_len = strlen(block_text);
+          size_t needed_len = current_len + strlen(sfile.buffer) + 20;
+          
+          if (needed_len >= block_text_size)
+            {
+              block_text_size = needed_len + 1024;
+              block_text = xrealloc (block_text, block_text_size);
+            }
+          
+          /* Add address and instruction */
+          sprintf (block_text + current_len, "%08lx: %s \n ", 
+                   (unsigned long)addr_offset, sfile.buffer);
+        }
+      
+      /* Check if this instruction is a branch/jump (end of basic block) */
+      if (inf->insn_info_valid
+          && ((inf->insn_type == dis_branch)
+              || (inf->insn_type == dis_condbranch)
+              || (inf->insn_type == dis_jsr)
+              || (inf->insn_type == dis_condjsr)))
+        {
+          is_branch = true;
+        }
+      
+      inf->stop_vma = 0;
+      addr_offset += octets / opb;
+      
+      /* End block if we hit a branch instruction */
+      if (is_branch)
+        {
+          struct basic_block *bb = basic_block_new (section->vma + block_start,
+                                                    section->vma + addr_offset,
+                                                    block_text);
+          if (blocks == NULL)
+            blocks = bb;
+          else
+            current_block->next = bb;
+          current_block = bb;
+          
+          /* Add explicit jump targets for this block */
+          for (ji = jumps; ji; ji = ji->next)
+            {
+              size_t i;
+              for (i = 0; i < ji->start.count; i++)
+                {
+                  if (ji->start.addresses[i] >= section->vma + block_start &&
+                      ji->start.addresses[i] < section->vma + addr_offset)
+                    {
+                      basic_block_add_jump_target (bb, ji->end);
+                    }
+                }
+            }
+          
+          /* For conditional branches, also add fall-through edge to next address */
+          if (inf->insn_info_valid && 
+              (inf->insn_type == dis_condbranch || inf->insn_type == dis_condjsr) &&
+              addr_offset < stop_offset)
+            {
+              basic_block_add_jump_target (bb, section->vma + addr_offset);
+            }
+          
+          /* Reset for next block */
+          free (block_text);
+          block_text = NULL;
+          block_text_size = 0;
+          block_start = addr_offset;
+        }
+    }
+  
+  /* Handle final block if any remaining instructions */
+  if (block_text != NULL && strlen(block_text) > 0)
+    {
+      struct basic_block *bb = basic_block_new (section->vma + block_start,
+                                                section->vma + addr_offset,
+                                                block_text);
+      if (blocks == NULL)
+        blocks = bb;
+      else
+        current_block->next = bb;
+        
+      /* Add jump targets for this block */
+      for (ji = jumps; ji; ji = ji->next)
+        {
+          size_t i;
+          for (i = 0; i < ji->start.count; i++)
+            {
+              if (ji->start.addresses[i] >= section->vma + block_start &&
+                  ji->start.addresses[i] < section->vma + addr_offset)
+                {
+                  basic_block_add_jump_target (bb, ji->end);
+                }
+            }
+        }
+    }
+  
+  /* Add fall-through edges for blocks that don't end with unconditional branches */
+  if (blocks != NULL)
+    {
+      struct basic_block *current;
+      for (current = blocks; current != NULL && current->next != NULL; current = current->next)
+        {
+          /* Check if the next block starts immediately after this one */
+          if (current->next->start_addr == current->end_addr)
+            {
+              /* Check if current block ends with an unconditional branch */
+              bool ends_with_unconditional_branch = false;
+              
+              /* Look for jumps that originate from this block */
+              for (ji = jumps; ji; ji = ji->next)
+                {
+                  size_t i;
+                  for (i = 0; i < ji->start.count; i++)
+                    {
+                      if (ji->start.addresses[i] >= current->start_addr &&
+                          ji->start.addresses[i] < current->end_addr)
+                        {
+                          /* This block contains a jump - need to determine if it's unconditional */
+                          /* For x86, unconditional jumps typically have mnemonics like jmp, call, ret */
+                          /* Conditional jumps have mnemonics like jle, jne, jg, etc. */
+                          /* For simplicity, check if jump target does NOT equal next sequential address */
+                          if (ji->end != current->end_addr)
+                            {
+                              /* This is likely an unconditional branch if it's the last instruction */
+                              /* and it doesn't fall through to the next address */
+                              /* We can also check the instruction bytes to be more precise */
+                              
+                              /* For now, use a heuristic: if this is the only jump from the block
+                                 and it targets a different address than the next sequential one */
+                              bool is_only_jump = true;
+                              struct jump_info *other_ji;
+                              for (other_ji = jumps; other_ji; other_ji = other_ji->next)
+                                {
+                                  if (other_ji != ji)
+                                    {
+                                      size_t j;
+                                      for (j = 0; j < other_ji->start.count; j++)
+                                        {
+                                          if (other_ji->start.addresses[j] >= current->start_addr &&
+                                              other_ji->start.addresses[j] < current->end_addr)
+                                            {
+                                              is_only_jump = false;
+                                              break;
+                                            }
+                                        }
+                                      if (!is_only_jump) break;
+                                    }
+                                }
+                              
+                              /* If this block has only one jump and it doesn't target the next address,
+                                 it's likely an unconditional branch */
+                              if (is_only_jump && ji->end != current->end_addr)
+                                {
+                                  ends_with_unconditional_branch = true;
+                                  break;
+                                }
+                            }
+                        }
+                    }
+                  if (ends_with_unconditional_branch) break;
+                }
+              
+              /* Only add fall-through edge if block doesn't end with unconditional branch */
+              if (!ends_with_unconditional_branch)
+                {
+                  /* Check if current block already has this as a jump target */
+                  bool already_has_edge = false;
+                  size_t i;
+                  for (i = 0; i < current->jump_count; i++)
+                    {
+                      if (current->jump_targets[i] == current->next->start_addr)
+                        {
+                          already_has_edge = true;
+                          break;
+                        }
+                    }
+                  
+                  /* Add fall-through edge if not already present */
+                  if (!already_has_edge)
+                    {
+                      basic_block_add_jump_target (current, current->next->start_addr);
+                    }
+                }
+            }
+        }
+    }
+  
+  if (block_text)
+    free (block_text);
+  
+  free (is_jump_target);
+  
+  disassemble_set_printf (inf, (void *) stdout, (fprintf_ftype) fprintf,
+                          (fprintf_styled_ftype) fprintf_styled);
+  free (sfile.buffer);
+  
+  return blocks;
 }
 
 /* Clone of disassemble_bytes to detect jumps inside a function.  */
@@ -4110,6 +4663,28 @@ disassemble_section (bfd *abfd, asection *section, void *inf)
 	      detected_jumps = disassemble_jumps (pinfo, paux->disassemble_fn,
 						  addr_offset, nextstop_offset,
 						  rel_offset, rel_pp, rel_ppend);
+	      
+	      /* Generate DOT file if requested and this function should be processed.  */
+	      if (visualize_jumps_dot && detected_jumps && do_print)
+	        {
+	          struct basic_block *blocks;
+	          
+	          blocks = create_basic_blocks (pinfo, paux->disassemble_fn,
+	                                        addr_offset, nextstop_offset,
+	                                        rel_offset, rel_pp, rel_ppend,
+	                                        detected_jumps);
+	          
+	          if (blocks)
+	            {
+	              generate_dot_file (sf.buffer, blocks, 
+	                                 section->vma + addr_offset);
+	              
+	              /* Free basic blocks */
+	              while (blocks)
+	                blocks = basic_block_free (blocks);
+	            }
+	        }
+	      
 	      /* Free symbol name.  */
 	      free (sf.buffer);
 	    }
@@ -6146,6 +6721,9 @@ main (int argc, char **argv)
 		  usage (stderr, 1);
 		}
 	    }
+	  break;
+	case OPTION_VISUALIZE_JUMPS_DOT:
+	  visualize_jumps_dot = true;
 	  break;
 	case OPTION_DISASSEMBLER_COLOR:
 	  if (streq (optarg, "off"))
