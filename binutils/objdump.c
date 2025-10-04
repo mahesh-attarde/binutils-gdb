@@ -140,6 +140,9 @@ static bool extended_color_output = false; /* --visualize-jumps=extended-color. 
 static int process_links = false;       /* --process-links.  */
 static int show_all_symbols;            /* --show-all-symbols.  */
 static bool decompressed_dumps = false; /* -Z, --decompress.  */
+static int alignment_size = 0;          /* --alignment-size.  */
+static bool show_alignment_info = false; /* --show-alignment.  */
+static bool alignment_header_printed = false; /* Track if alignment header is shown */
 
 static struct symbol_entry
   {
@@ -455,7 +458,11 @@ usage (FILE *stream, int status)
       fprintf (stream, _("\
       --disassembler-color=on        Enable disassembler color output.\n"));
       fprintf (stream, _("\
-      --disassembler-color=extended  Use 8-bit colors in disassembler output.\n\n"));
+      --disassembler-color=extended  Use 8-bit colors in disassembler output.\n"));
+      fprintf (stream, _("\
+      --alignment-size=SIZE          Set alignment boundary (16 or 32 bytes)\n"));
+      fprintf (stream, _("\
+      --show-alignment               Show alignment offset and window slot addresses\n\n"));
 
       list_supported_targets (program_name, stream);
       list_supported_architectures (program_name, stream);
@@ -501,7 +508,9 @@ enum option_values
     OPTION_SFRAME,
     OPTION_VISUALIZE_JUMPS,
     OPTION_VISUALIZE_JUMPS_DOT,
-    OPTION_DISASSEMBLER_COLOR
+    OPTION_DISASSEMBLER_COLOR,
+    OPTION_ALIGNMENT_SIZE,
+    OPTION_SHOW_ALIGNMENT
   };
 
 static struct option long_options[]=
@@ -573,9 +582,11 @@ static struct option long_options[]=
   {"visualize-jumps-dot", no_argument, 0, OPTION_VISUALIZE_JUMPS_DOT},
   {"wide", no_argument, NULL, 'w'},
   {"disassembler-color", required_argument, NULL, OPTION_DISASSEMBLER_COLOR},
+  {"alignment-size", required_argument, NULL, OPTION_ALIGNMENT_SIZE},
+  {"show-alignment", no_argument, NULL, OPTION_SHOW_ALIGNMENT},
   {NULL, no_argument, NULL, 0}
 };
-
+
 static void
 my_bfd_nonfatal (const char *msg)
 {
@@ -3923,6 +3934,52 @@ print_jump_visualisation (bfd_vma addr, int max_level, char *line_buffer,
     }
 }
 
+////////////////////////  ALIGNMENT ///////////////////////////////
+static unsigned int
+calculate_alignment_offset (bfd_vma addr, int alignment)
+{
+  if (alignment == 0)
+    return 0;
+  return addr % alignment;
+}
+
+
+static bfd_vma
+calculate_window_slot_address (bfd_vma addr, int alignment)
+{
+  if (alignment == 0)
+    return addr;
+  return (addr / alignment) * alignment;
+}
+
+
+static void
+print_alignment_info (bfd_vma addr, int alignment)
+{
+  if (!show_alignment_info || alignment == 0)
+    return;
+  
+  /* Print alignment size header only once */
+  if (!alignment_header_printed)
+    {
+      printf ("\n[Alignment: %d bytes]\n", alignment);
+      alignment_header_printed = true;
+    }
+    
+  unsigned int offset = calculate_alignment_offset (addr, alignment);
+  
+  if (offset == 0)
+    {
+      printf (" [%3u]            ", offset);
+    }
+  else
+    {
+      bfd_vma window_slot = calculate_window_slot_address (addr, alignment);
+      printf (" [%3u:0x%08lx] ", offset, (unsigned long) window_slot);
+    }
+}
+////////////////////////  ALIGNMENT ///////////////////////////////
+
 /* Disassemble some data in memory between given values.  */
 
 static void
@@ -4074,6 +4131,7 @@ disassemble_bytes (struct disassemble_info *inf,
 	      if (*s == '\0')
 		*--s = '0';
 	      printf ("%s:\t", buf + skip_addr_chars);
+	      print_alignment_info (section->vma + addr_offset, alignment_size);
 	    }
 	  else
 	    {
@@ -4081,6 +4139,7 @@ disassemble_bytes (struct disassemble_info *inf,
 	      objdump_print_address (section->vma + addr_offset, inf);
 	      aux->require_sec = false;
 	      putchar (' ');
+	      print_alignment_info (section->vma + addr_offset, alignment_size);
 	    }
 
 	  print_jump_visualisation (section->vma + addr_offset,
@@ -7085,6 +7144,17 @@ main (int argc, char **argv)
 	case 'H':
 	  usage (stdout, 0);
 	  /* No need to set seenflag or to break - usage() does not return.  */
+	case OPTION_ALIGNMENT_SIZE:
+	  alignment_size = atoi (optarg);
+	  if (alignment_size != 16 && alignment_size != 32)
+	    {
+	      non_fatal (_("alignment size must be 16 or 32"));
+	      usage (stderr, 1);
+	    }
+	  break;
+	case OPTION_SHOW_ALIGNMENT:
+	  show_alignment_info = true;
+	  break;
 	default:
 	  usage (stderr, 1);
 	}
