@@ -3117,11 +3117,60 @@ generate_dot_file (const char *function_name,
   fprintf (dot_file, "  node [shape=box, fontname=\"Courier\", align=\"left\", style=filled, fillcolor=lightblue, fixedsize=false, width=6.0];\n");
   fprintf (dot_file, "  edge [constraint=true, color=black];\n\n");
   
+  /* Create a map to identify which blocks are jump targets */
+  bool *is_target = xcalloc(1, sizeof(bool));
+  int num_blocks = 0;
+  
+  /* Count blocks and mark jump targets */
+  for (bb = blocks; bb; bb = bb->next) {
+    num_blocks++;
+  }
+  
+  is_target = xrealloc(is_target, num_blocks * sizeof(bool));
+  memset(is_target, 0, num_blocks * sizeof(bool));
+  
+  /* Mark which blocks are jump targets */
+  int block_idx = 0;
+  for (bb = blocks; bb; bb = bb->next) {
+    struct basic_block *check_bb;
+    for (check_bb = blocks; check_bb; check_bb = check_bb->next) {
+      for (i = 0; i < check_bb->jump_count; i++) {
+        if (check_bb->jump_targets[i] == bb->start_addr) {
+          is_target[block_idx] = true;
+          break;
+        }
+      }
+      if (is_target[block_idx]) break;
+    }
+    block_idx++;
+  }
+  
   /* Write nodes for basic blocks */
+  block_idx = 0;
   for (bb = blocks; bb; bb = bb->next)
     {
-      fprintf (dot_file, "  \"bb_%lx\" [label=\"", 
-               (unsigned long)(bb->start_addr));
+      /* Determine node color based on properties */
+      const char *fill_color = "lightblue";
+      if (is_target[block_idx]) {
+        fill_color = "lightgreen";  /* Jump targets in green */
+      }
+      if (bb == blocks) {
+        fill_color = "lightyellow";  /* Entry block in yellow */
+      }
+      
+      fprintf (dot_file, "  \"bb_%lx\" [fillcolor=%s, label=\"", 
+               (unsigned long)(bb->start_addr), fill_color);
+      
+      /* Add block header with address and target info */
+      fprintf (dot_file, "BLOCK %08lx", (unsigned long)(bb->start_addr));
+      if (is_target[block_idx]) {
+        fprintf (dot_file, " [TARGET]");
+      }
+      if (bb == blocks) {
+        fprintf (dot_file, " [ENTRY]");
+      }
+      fprintf (dot_file, "\n");
+      fprintf (dot_file, "----------------------------------------\n");
       
       /* Escape special characters in disassembly text */
       const char *text = bb->disasm_text;
@@ -3146,18 +3195,44 @@ generate_dot_file (const char *function_name,
         }
       
       fprintf (dot_file, "\"];\n");
+      block_idx++;
     }
+  
+  /* Cleanup */
+  free(is_target);
   
   fprintf (dot_file, "\n");
   
-  /* Write edges for jumps */
+  /* Write edges for jumps with enhanced styling */
   for (bb = blocks; bb; bb = bb->next)
     {
       for (i = 0; i < bb->jump_count; i++)
         {
-          fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\";\n",
-                   (unsigned long)(bb->start_addr),
-                   (unsigned long)(bb->jump_targets[i]));
+          bfd_vma target_addr = bb->jump_targets[i];
+          bfd_vma source_addr = bb->start_addr;
+          
+          /* Check if this is a fall-through edge (sequential) */
+          bool is_fallthrough = (target_addr == bb->end_addr);
+          
+          /* Check if this is a backward jump (likely a loop) */
+          bool is_backward = (target_addr < source_addr);
+          
+          if (is_fallthrough) {
+            /* Fall-through edges: dashed green */
+            fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\" [style=dashed, color=green, label=\"fall-through\"];\n",
+                     (unsigned long)source_addr,
+                     (unsigned long)target_addr);
+          } else if (is_backward) {
+            /* Backward jumps: red (likely loops) */
+            fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\" [color=red, penwidth=2, label=\"backward\"];\n",
+                     (unsigned long)source_addr,
+                     (unsigned long)target_addr);
+          } else {
+            /* Forward jumps: blue */
+            fprintf (dot_file, "  \"bb_%lx\" -> \"bb_%lx\" [color=blue, penwidth=2, label=\"jump\"];\n",
+                     (unsigned long)source_addr,
+                     (unsigned long)target_addr);
+          }
         }
     }
   
@@ -3365,9 +3440,45 @@ create_basic_blocks (struct disassemble_info *inf,
               block_text = xrealloc (block_text, block_text_size);
             }
           
-          /* Add address and instruction */
-          sprintf (block_text + current_len, "%08lx: %s \n ", 
-                   (unsigned long)addr_offset, sfile.buffer);
+          /* Add address and instruction with better formatting */
+          bfd_vma full_addr = section->vma + addr_offset;
+          char *cleaned_instr = strdup(sfile.buffer);
+          
+          /* Clean up and format instruction */
+          /* Remove excess whitespace and tabs */
+          char *src = cleaned_instr, *dst = cleaned_instr;
+          while (*src) {
+            if (*src == '\t') {
+              *dst++ = ' ';
+              src++;
+            } else if (*src == ' ' && *(src+1) == ' ') {
+              /* Skip multiple spaces */
+              src++;
+            } else {
+              *dst++ = *src++;
+            }
+          }
+          *dst = '\0';
+          
+          /* Check if this is a jump/branch instruction for special formatting */
+          bool is_jump = false;
+          if (inf->insn_info_valid && 
+              ((inf->insn_type == dis_branch) || 
+               (inf->insn_type == dis_condbranch) ||
+               (inf->insn_type == dis_jsr) ||
+               (inf->insn_type == dis_condjsr))) {
+            is_jump = true;
+          }
+          
+          if (is_jump) {
+            sprintf (block_text + current_len, "%08lx:  %s [JUMP]\n", 
+                     (unsigned long)full_addr, cleaned_instr);
+          } else {
+            sprintf (block_text + current_len, "%08lx:  %s\n", 
+                     (unsigned long)full_addr, cleaned_instr);
+          }
+          
+          free(cleaned_instr);
         }
       
       /* Check if this instruction is a branch/jump (end of basic block) */

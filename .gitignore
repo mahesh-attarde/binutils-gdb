@@ -76,3 +76,5 @@ stamp-*
 /gmp*
 /isl*
 /gettext*
+/build
+/dependent
